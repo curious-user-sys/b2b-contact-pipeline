@@ -6,4 +6,3 @@ phonenumbers
 httpx
 greenlet
 crawl4ai
-crawl4ai-setup
