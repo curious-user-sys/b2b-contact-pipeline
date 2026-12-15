@@ -2,7 +2,8 @@ from collections.abc import AsyncGenerator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import and_, exists, func, or_, select, text
+from sqlalchemy.orm import aliased
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -60,6 +61,7 @@ class ContactRepository:
 
     async def claim_pending_jobs(self, batch_size: int = 5) -> list[CrawlJobDTO]:
         now = datetime.now(timezone.utc)
+        active_job = aliased(CrawlJob)
         stmt = (
             select(CrawlJob, Company)
             .join(Company, Company.id == CrawlJob.company_id)
@@ -70,6 +72,12 @@ class ContactRepository:
                         CrawlJob.status == "failed",
                         CrawlJob.attempts < CrawlJob.max_attempts,
                         or_(CrawlJob.scheduled_at.is_(None), CrawlJob.scheduled_at <= now),
+                        ~exists(
+                            select(1).where(
+                                active_job.company_id == CrawlJob.company_id,
+                                active_job.status.in_(("pending", "running")),
+                            )
+                        ),
                     ),
                 )
             )

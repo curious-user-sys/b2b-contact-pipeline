@@ -1,12 +1,15 @@
 import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
 import threading
+import time
 
+from app.crawlers.crawl_logger import CrawlTelemetryLogger, resolve_run_log_dir
 from app.services.pipeline_service import ContactPipelineService
 
 
@@ -14,9 +17,9 @@ def parse_targets_file(file_path: str | Path) -> list[tuple[str, str | None, str
     """
     Metin dosyasından hedef listesini okur.
     Desteklenen satır biçimleri:
-      - https://example.com
-      - https://example.com | Example Ltd | DE
-      - https://example.com,Example Ltd,DE
+    - https://example.com
+    - https://example.com | Example Ltd | DE
+    - https://example.com,Example Ltd,DE
     """
     path = Path(file_path)
     if not path.exists():
@@ -75,17 +78,26 @@ async def run_worker_batch(
 ) -> dict[str, int]:
     own_service = service is None
     active_service = service or ContactPipelineService.create_isolated()
+    run_dir = resolve_run_log_dir()
+    telemetry = CrawlTelemetryLogger(log_dir=run_dir)
+
     try:
         jobs = await active_service.claim_pending_jobs(batch_size=batch_size)
         if not jobs:
             return {"claimed": 0, "status": 0}
 
-        job_ids_csv = ",".join(str(j.job_id) for j in jobs)
+        job_ids = [j.job_id for j in jobs if j.job_id is not None]
+        job_ids_csv = ",".join(str(jid) for jid in job_ids)
+
+        telemetry.log_worker_claim(worker_label, job_ids, crawl_mode)
+        batch_t0 = time.perf_counter()
         print(
             f"[{worker_label}] {len(jobs)} iş alındı (job_ids={job_ids_csv}, mode={crawl_mode}). "
-            f"Scrapy başlatılıyor..."
+            f"Scrapy başlatılıyor...",
+            flush=True,
         )
 
+        child_env = {**os.environ, "CRAWL_LOG_DIR": str(run_dir)}
         proc = await asyncio.to_thread(
             subprocess.run,
             [
@@ -98,16 +110,38 @@ async def run_worker_batch(
                 f"job_ids={job_ids_csv}",
                 "-a",
                 f"crawl_mode={crawl_mode}",
+                "-a",
+                f"worker_id={worker_label}",
             ],
+            env=child_env,
             check=False,
         )
+        batch_elapsed = round(time.perf_counter() - batch_t0, 3)
+
         if proc.returncode != 0:
+            telemetry.log_worker_batch_done(
+                worker_label,
+                job_ids,
+                batch_elapsed,
+                success=False,
+                returncode=proc.returncode,
+                error=f"Scrapy exit code: {proc.returncode}",
+            )
             for job in jobs:
                 await active_service.complete_company_crawl(
                     job_id=job.job_id,
                     status="failed",
                     error_message=f"Scrapy exit code: {proc.returncode}",
                 )
+        else:
+            telemetry.log_worker_batch_done(
+                worker_label,
+                job_ids,
+                batch_elapsed,
+                success=True,
+                returncode=0,
+            )
+
         return {"claimed": len(jobs), "status": proc.returncode}
     finally:
         if own_service:
@@ -182,6 +216,9 @@ def run_threaded_workers(
     poll_interval: float = 3.0,
     crawl_mode: str = "auto",
 ) -> dict[str, object]:
+    run_dir = resolve_run_log_dir()
+    print(f"[LOG-DIR] Log klasörü: {run_dir}", flush=True)
+
     stop_event = threading.Event()
     prev_sigint = None
     prev_sigterm = None
@@ -250,6 +287,8 @@ def main() -> None:
     parser.add_argument("--poll", action="store_true", help="Kuyruk boşalsa bile yeni iş bekle")
     parser.add_argument("--poll-interval", type=float, default=3.0, help="Boş kuyrukta bekleme süresi (sn)")
     args = parser.parse_args()
+
+    resolve_run_log_dir()
 
     if args.targets_file:
         asyncio.run(enqueue_targets_from_file(args.targets_file))

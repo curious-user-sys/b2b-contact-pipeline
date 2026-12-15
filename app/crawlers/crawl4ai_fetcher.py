@@ -1,6 +1,7 @@
 import asyncio
 from dataclasses import dataclass
 import os
+import time
 
 os.environ.setdefault("CRAWL4AI_NO_CLOUD_NOTICE", "1")
 
@@ -11,6 +12,8 @@ class RenderedPageResult:
     html: str = ""
     success: bool = False
     error: str | None = None
+    status_code: int | None = None
+    duration_s: float = 0.0
 
 
 class Crawl4AIFetcher:
@@ -58,29 +61,51 @@ class Crawl4AIFetcher:
     async def fetch(self, url: str) -> RenderedPageResult:
         await self.start()
         async with self._semaphore:
+            t0 = time.perf_counter()
             try:
                 result = await self._crawler.arun(url=url, config=self._run_config)
+                elapsed = round(time.perf_counter() - t0, 3)
                 html = getattr(result, "html", None) or ""
                 final_url = getattr(result, "redirected_url", None) or getattr(result, "url", None) or url
                 status_code = getattr(result, "status_code", None)
                 err = str(getattr(result, "error_message", None) or "")
 
                 if getattr(result, "success", False) and html:
-                    return RenderedPageResult(url=final_url, html=html, success=True)
+                    return RenderedPageResult(
+                        url=final_url,
+                        html=html,
+                        success=True,
+                        status_code=status_code or 200,
+                        duration_s=elapsed,
+                    )
 
-                # Küçük ama geçerli HTML sayfalarda Tier-3 Structural false-positive kurtarması
                 is_structural_fp = "Blocked by anti-bot protection: Structural:" in err
                 if is_structural_fp and html and (status_code is None or status_code < 400):
-                    return RenderedPageResult(url=final_url, html=html, success=True)
+                    return RenderedPageResult(
+                        url=final_url,
+                        html=html,
+                        success=True,
+                        status_code=status_code or 200,
+                        duration_s=elapsed,
+                    )
 
                 return RenderedPageResult(
                     url=final_url,
                     html=html,
                     success=False,
                     error=err or "empty_rendered_html",
+                    status_code=status_code,
+                    duration_s=elapsed,
                 )
             except Exception as exc:
-                return RenderedPageResult(url=url, html="", success=False, error=str(exc))
+                elapsed = round(time.perf_counter() - t0, 3)
+                return RenderedPageResult(
+                    url=url,
+                    html="",
+                    success=False,
+                    error=f"{type(exc).__name__}: {exc}",
+                    duration_s=elapsed,
+                )
 
     async def aclose(self) -> None:
         if self._crawler is not None:

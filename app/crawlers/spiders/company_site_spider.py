@@ -1,11 +1,14 @@
 from collections import defaultdict
 import heapq
+import os
+import time
 from urllib.parse import urljoin, urlparse
 
 from parsel import Selector
 import scrapy
 
 from app.crawlers.crawl4ai_fetcher import Crawl4AIFetcher
+from app.crawlers.crawl_logger import CrawlTelemetryLogger
 from app.crawlers.items import ContactPointScrapyItem, PersonScrapyItem
 from app.schemas import CrawlJobDTO, PageExtractionResultDTO
 from app.services.extractor_service import ContactExtractorService
@@ -23,6 +26,7 @@ DEFAULT_SEED_PATHS = ("/contact", "/about", "/team", "/impressum", "/iletisim")
 MAX_PAGES_PER_COMPANY = 15
 DEFAULT_MAX_JS_PAGES_PER_COMPANY = 5
 MAX_DISCOVERED_LINKS_PER_PAGE = 10
+HANDLED_HTTP_STATUSES = [400, 401, 403, 404, 408, 429, 500, 502, 503, 504]
 THIRD_PARTY_REDIRECT_HOSTS = {
     "linkedin.com", "facebook.com", "instagram.com", "twitter.com", "x.com",
     "youtube.com", "google.com", "apple.com", "microsoft.com",
@@ -41,6 +45,7 @@ class CompanySiteSpider(scrapy.Spider):
         job_ids: str | None = None,
         crawl_mode: str = "auto",
         max_js_pages: int | str = DEFAULT_MAX_JS_PAGES_PER_COMPANY,
+        worker_id: str | int | None = None,
         *args,
         **kwargs,
     ):
@@ -51,6 +56,8 @@ class CompanySiteSpider(scrapy.Spider):
         self.job_ids_arg = job_ids
         self.requested_crawl_mode = (crawl_mode or "auto").strip().lower()
         self.max_js_pages_per_company = max(1, int(max_js_pages))
+        raw_worker = str(worker_id or os.environ.get("WORKER_ID") or "CLI").strip()
+        self.worker_tag = raw_worker if raw_worker.startswith("WORKER-") or raw_worker == "CLI" else f"WORKER-{raw_worker}"
 
         self.visited_urls: set[str] = set()
         self.js_rendered_urls: set[str] = set()
@@ -58,11 +65,14 @@ class CompanySiteSpider(scrapy.Spider):
         self.company_js_counts: dict[int, int] = defaultdict(int)
         self.company_allowed_hosts: dict[int, set[str]] = defaultdict(set)
         self.company_preferred_langs: dict[int, str | None] = {}
+        self.company_domains: dict[int, str] = {}
         self.active_job_ids: list[int] = []
+        self.tracked_company_ids: list[int] = []
 
         self.js_domains = load_js_domains()
         self.service = ContactPipelineService()
         self.extractor = ContactExtractorService()
+        self.telemetry = CrawlTelemetryLogger(logger=self.logger.logger)
         self.js_fetcher: Crawl4AIFetcher | None = None
 
     def _get_js_fetcher(self) -> Crawl4AIFetcher:
@@ -99,7 +109,6 @@ class CompanySiteSpider(scrapy.Spider):
         allowed = self.company_allowed_hosts[company_id]
         if candidate_host in allowed:
             return True
-        # Marka içi TLD yönlendirmesi (ör. havelsan.com.tr -> havelsan.com)
         cand_label = candidate_host.split(":")[0].split(".")[0]
         if len(cand_label) >= 4:
             for ah in allowed:
@@ -107,16 +116,48 @@ class CompanySiteSpider(scrapy.Spider):
                     return True
         return False
 
-    def _build_items(
+    def _record_and_build_items(
         self,
         company_id: int,
         job_id: int,
         source_url: str,
         page_type: str,
+        engine: str,
+        status_code: int | None,
+        duration_s: float,
         result: PageExtractionResultDTO,
     ) -> list[scrapy.Item]:
+        domain = self.company_domains.get(company_id, canonical_host(urlparse(source_url).netloc))
+        emails = sum(1 for c in result.contact_points if c.point_type == "email")
+        phones = sum(1 for c in result.contact_points if c.point_type == "phone")
+        whatsapps = sum(1 for c in result.contact_points if c.point_type == "whatsapp")
+        people_cnt = len(result.people)
+
+        self.telemetry.log_page_fetch(
+            worker_id=self.worker_tag,
+            company_id=company_id,
+            domain=domain,
+            url=source_url,
+            engine=engine,
+            status_code=status_code,
+            duration_s=duration_s,
+            emails=emails,
+            phones=phones,
+            whatsapps=whatsapps,
+            people=people_cnt,
+        )
+
         items: list[scrapy.Item] = []
         for cp in result.contact_points:
+            self.telemetry.log_extracted_item(
+                worker_id=self.worker_tag,
+                company_id=company_id,
+                domain=domain,
+                url=source_url,
+                kind=cp.point_type,
+                value=cp.normalized_value,
+                method=cp.extraction_method,
+            )
             items.append(
                 ContactPointScrapyItem(
                     company_id=company_id,
@@ -131,6 +172,16 @@ class CompanySiteSpider(scrapy.Spider):
                 )
             )
         for person in result.people:
+            role_txt = f" [{person.job_title}]" if person.job_title else ""
+            self.telemetry.log_extracted_item(
+                worker_id=self.worker_tag,
+                company_id=company_id,
+                domain=domain,
+                url=source_url,
+                kind="person",
+                value=f"{person.full_name}{role_txt}",
+                method=person.extraction_method,
+            )
             items.append(
                 PersonScrapyItem(
                     company_id=company_id,
@@ -156,7 +207,6 @@ class CompanySiteSpider(scrapy.Spider):
         html: str,
         country_code: str | None,
     ) -> list[tuple[int, str]]:
-        """Anchor metni + DOM konumu + URL puanlamasıyla en yüksek öncelikli sayfa linklerini döndürür."""
         if not html:
             return []
         selector = Selector(text=html)
@@ -208,8 +258,8 @@ class CompanySiteSpider(scrapy.Spider):
         return selected
 
     async def _crawl_job_direct_crawl4ai(self, job: CrawlJobDTO):
+        domain = self.company_domains[job.company_id]
         self._register_company_host(job.company_id, job.target_url)
-        # Max-heap (negatif skor) ile en yüksek puanlı sayfaları önce tara
         heap: list[tuple[int, int, str]] = []
         seq = 0
         root_norm = job.target_url.rstrip("/")
@@ -231,8 +281,15 @@ class CompanySiteSpider(scrapy.Spider):
 
             rendered = await fetcher.fetch(current_url)
             if not rendered.success or not rendered.html:
-                self.logger.warning(
-                    f"[CRAWL4AI-DIRECT] Render başarısız ({current_url}): {rendered.error}"
+                self.telemetry.log_error(
+                    worker_id=self.worker_tag,
+                    company_id=job.company_id,
+                    domain=domain,
+                    url=current_url,
+                    engine="CRAWL4AI-DIRECT",
+                    error_type="CRAWL4AI_RENDER_ERROR",
+                    detail=rendered.error or "empty_html",
+                    duration_s=rendered.duration_s,
                 )
                 continue
 
@@ -244,7 +301,16 @@ class CompanySiteSpider(scrapy.Spider):
                 country_code=job.country_code,
                 html=rendered.html,
             )
-            for item in self._build_items(job.company_id, job.job_id, effective_url, page_type, result):
+            for item in self._record_and_build_items(
+                company_id=job.company_id,
+                job_id=job.job_id,
+                source_url=effective_url,
+                page_type=page_type,
+                engine="CRAWL4AI-DIRECT",
+                status_code=rendered.status_code,
+                duration_s=rendered.duration_s,
+                result=result,
+            ):
                 yield item
 
             for score, next_url in self._discover_priority_links(
@@ -269,50 +335,172 @@ class CompanySiteSpider(scrapy.Spider):
         for job in jobs:
             if job.job_id:
                 self.active_job_ids.append(job.job_id)
+            if job.company_id not in self.tracked_company_ids:
+                self.tracked_company_ids.append(job.company_id)
 
-            self._register_company_host(job.company_id, job.target_url)
             target_host = canonical_host(urlparse(job.target_url).netloc)
+            self.company_domains[job.company_id] = target_host
+            self._register_company_host(job.company_id, job.target_url)
+
             effective_mode = resolve_crawl_mode(
                 domain=target_host,
                 requested_mode=self.requested_crawl_mode,
                 js_domains=self.js_domains,
             )
-            self.logger.info(f"[{target_host}] Seçilen tarama modu: {effective_mode}")
+            mode_reason = (
+                "js_domains.json"
+                if self.requested_crawl_mode == "auto" and effective_mode == "crawl4ai"
+                else f"requested={self.requested_crawl_mode}"
+            )
+            self.telemetry.register_company(
+                worker_id=self.worker_tag,
+                company_id=job.company_id,
+                job_id=job.job_id,
+                domain=target_host,
+                target_url=job.target_url,
+                crawl_mode=effective_mode,
+            )
+            self.telemetry.log_mode_selected(
+                worker_id=self.worker_tag,
+                company_id=job.company_id,
+                domain=target_host,
+                mode=effective_mode,
+                reason=mode_reason,
+            )
 
             if effective_mode == "crawl4ai":
                 async for item in self._crawl_job_direct_crawl4ai(job):
                     yield item
                 continue
 
-            meta = {
+            base_meta = {
                 "company_id": job.company_id,
                 "job_id": job.job_id,
                 "country_code": job.country_code,
                 "effective_mode": effective_mode,
+                "handle_httpstatus_list": HANDLED_HTTP_STATUSES,
             }
             root_norm = job.target_url.rstrip("/")
             if root_norm not in self.visited_urls:
                 self.visited_urls.add(root_norm)
+                meta = {**base_meta, "req_started_at": time.perf_counter()}
                 yield scrapy.Request(
-                    url=job.target_url, callback=self.parse_page, meta=dict(meta), priority=100
+                    url=job.target_url,
+                    callback=self.parse_page,
+                    errback=self.handle_request_error,
+                    meta=meta,
+                    priority=100,
                 )
 
             for path in DEFAULT_SEED_PATHS:
                 target = urljoin(job.target_url, path)
                 if target.rstrip("/") not in self.visited_urls:
                     self.visited_urls.add(target.rstrip("/"))
+                    meta = {**base_meta, "req_started_at": time.perf_counter()}
                     yield scrapy.Request(
-                        url=target, callback=self.parse_page, meta=dict(meta), priority=10
+                        url=target,
+                        callback=self.parse_page,
+                        errback=self.handle_request_error,
+                        meta=meta,
+                        priority=10,
                     )
+
+    async def handle_request_error(self, failure):
+        req = failure.request
+        company_id = req.meta.get("company_id")
+        domain = self.company_domains.get(company_id, canonical_host(urlparse(req.url).netloc))
+        started_at = req.meta.get("req_started_at")
+        elapsed = round(time.perf_counter() - started_at, 3) if started_at else 0.0
+        err_type = failure.type.__name__ if getattr(failure, "type", None) else "SCRAPY_REQUEST_ERROR"
+        self.telemetry.log_error(
+            worker_id=self.worker_tag,
+            company_id=company_id or 0,
+            domain=domain,
+            url=req.url,
+            engine="SCRAPY",
+            error_type=err_type,
+            detail=failure.getErrorMessage(),
+            duration_s=elapsed,
+        )
 
     async def parse_page(self, response):
         company_id = response.meta["company_id"]
         job_id = response.meta["job_id"]
         country_code = response.meta["country_code"]
         effective_mode = response.meta.get("effective_mode", "auto")
+        domain = self.company_domains.get(company_id, canonical_host(urlparse(response.url).netloc))
+        started_at = response.meta.get("req_started_at")
+        download_lat = response.meta.get("download_latency")
+        scrapy_elapsed = round(float(download_lat), 3) if download_lat is not None else (round(time.perf_counter() - started_at, 3) if started_at else 0.0)
+
         if self.company_page_counts[company_id] >= MAX_PAGES_PER_COMPANY:
             return
         self.company_page_counts[company_id] += 1
+
+        page_type = classify_page_type(response.url)
+        norm_url = response.url.rstrip("/")
+
+        # HTTP 4xx / 5xx durumlarını logla; 403/429 WAF engelinde öncelikli sayfaysa Crawl4AI fallback dene
+        if response.status >= 400:
+            self.telemetry.log_error(
+                worker_id=self.worker_tag,
+                company_id=company_id,
+                domain=domain,
+                url=response.url,
+                engine="SCRAPY",
+                error_type=f"HTTP_{response.status}",
+                detail=f"HTTP status {response.status}",
+                duration_s=scrapy_elapsed,
+            )
+            if (
+                response.status in (403, 429)
+                and effective_mode == "auto"
+                and page_type in {"homepage", "contact", "impressum", "team"}
+                and norm_url not in self.js_rendered_urls
+                and self.company_js_counts[company_id] < self.max_js_pages_per_company
+            ):
+                self.js_rendered_urls.add(norm_url)
+                self.company_js_counts[company_id] += 1
+                reason = f"http_{response.status}_blocked"
+                self.telemetry.log_fallback_trigger(
+                    worker_id=self.worker_tag,
+                    company_id=company_id,
+                    domain=domain,
+                    url=response.url,
+                    reason=reason,
+                    count=self.company_js_counts[company_id],
+                    limit=self.max_js_pages_per_company,
+                )
+                rendered = await self._get_js_fetcher().fetch(response.url)
+                if rendered.success and rendered.html:
+                    eff_url = rendered.url or response.url
+                    self._register_company_host(company_id, eff_url, rendered.html)
+                    result = self.extractor.extract_all(
+                        url=eff_url, country_code=country_code, html=rendered.html
+                    )
+                    for item in self._record_and_build_items(
+                        company_id=company_id,
+                        job_id=job_id,
+                        source_url=eff_url,
+                        page_type=page_type,
+                        engine="CRAWL4AI-FALLBACK",
+                        status_code=rendered.status_code,
+                        duration_s=rendered.duration_s,
+                        result=result,
+                    ):
+                        yield item
+                else:
+                    self.telemetry.log_error(
+                        worker_id=self.worker_tag,
+                        company_id=company_id,
+                        domain=domain,
+                        url=response.url,
+                        engine="CRAWL4AI-FALLBACK",
+                        error_type="CRAWL4AI_RENDER_ERROR",
+                        detail=rendered.error or "empty_html",
+                        duration_s=rendered.duration_s,
+                    )
+            return
 
         content_type = response.headers.get(b"Content-Type", b"").decode("latin1").lower()
         if content_type and "html" not in content_type and "xhtml" not in content_type:
@@ -320,12 +508,11 @@ class CompanySiteSpider(scrapy.Spider):
 
         html = response.text
         self._register_company_host(company_id, response.url, html)
-        page_type = classify_page_type(response.url)
         result = self.extractor.extract_all(
             url=response.url, country_code=country_code, html=html
         )
 
-        norm_url = response.url.rstrip("/")
+        used_fallback = False
         if (
             effective_mode == "auto"
             and norm_url not in self.js_rendered_urls
@@ -337,42 +524,83 @@ class CompanySiteSpider(scrapy.Spider):
             if should_fallback:
                 self.js_rendered_urls.add(norm_url)
                 self.company_js_counts[company_id] += 1
-                self.logger.info(
-                    f"[CRAWL4AI-FALLBACK] {response.url} -> sebep={reason} "
-                    f"({self.company_js_counts[company_id]}/{self.max_js_pages_per_company})"
+                self.telemetry.log_fallback_trigger(
+                    worker_id=self.worker_tag,
+                    company_id=company_id,
+                    domain=domain,
+                    url=response.url,
+                    reason=reason,
+                    count=self.company_js_counts[company_id],
+                    limit=self.max_js_pages_per_company,
                 )
                 rendered = await self._get_js_fetcher().fetch(response.url)
                 if rendered.success and rendered.html:
+                    used_fallback = True
                     html = rendered.html
-                    self._register_company_host(company_id, rendered.url or response.url, html)
+                    eff_url = rendered.url or response.url
+                    self._register_company_host(company_id, eff_url, html)
                     result = self.extractor.extract_all(
-                        url=rendered.url or response.url,
-                        country_code=country_code,
-                        html=html,
+                        url=eff_url, country_code=country_code, html=html
                     )
+                    for item in self._record_and_build_items(
+                        company_id=company_id,
+                        job_id=job_id,
+                        source_url=eff_url,
+                        page_type=page_type,
+                        engine="CRAWL4AI-FALLBACK",
+                        status_code=rendered.status_code,
+                        duration_s=rendered.duration_s,
+                        result=result,
+                    ):
+                        yield item
                 else:
-                    self.logger.warning(
-                        f"[CRAWL4AI-FALLBACK] Render başarısız ({response.url}): {rendered.error}"
+                    self.telemetry.log_error(
+                        worker_id=self.worker_tag,
+                        company_id=company_id,
+                        domain=domain,
+                        url=response.url,
+                        engine="CRAWL4AI-FALLBACK",
+                        error_type="CRAWL4AI_RENDER_ERROR",
+                        detail=rendered.error or "empty_html",
+                        duration_s=rendered.duration_s,
                     )
 
-        for item in self._build_items(company_id, job_id, response.url, page_type, result):
-            yield item
+        if not used_fallback:
+            for item in self._record_and_build_items(
+                company_id=company_id,
+                job_id=job_id,
+                source_url=response.url,
+                page_type=page_type,
+                engine="SCRAPY",
+                status_code=response.status,
+                duration_s=scrapy_elapsed,
+                result=result,
+            ):
+                yield item
 
-        clean_meta = {
-            "company_id": company_id,
-            "job_id": job_id,
-            "country_code": country_code,
-            "effective_mode": effective_mode,
-        }
         for score, next_url in self._discover_priority_links(
             company_id, response.url, html, country_code
         ):
+            clean_meta = {
+                "company_id": company_id,
+                "job_id": job_id,
+                "country_code": country_code,
+                "effective_mode": effective_mode,
+                "handle_httpstatus_list": HANDLED_HTTP_STATUSES,
+                "req_started_at": time.perf_counter(),
+            }
             yield scrapy.Request(
-                url=next_url, callback=self.parse_page, meta=dict(clean_meta), priority=score
+                url=next_url,
+                callback=self.parse_page,
+                errback=self.handle_request_error,
+                meta=clean_meta,
+                priority=score,
             )
 
     async def closed(self, reason):
         if self.js_fetcher is not None:
             await self.js_fetcher.aclose()
+        for company_id in self.tracked_company_ids:
+            self.telemetry.log_company_summary(worker_id=self.worker_tag, company_id=company_id)
         for job_id in self.active_job_ids:
             await self.service.complete_company_crawl(job_id=job_id, status="completed")
