@@ -40,3 +40,5 @@ pip freeze > requirements.txt
 
 
 NOTLAR.TXTkodlar*.txt
+NOTLAR.TXT
+kodlar.txt

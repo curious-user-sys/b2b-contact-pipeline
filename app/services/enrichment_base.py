@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 
 from app.schemas import MobileEnrichmentResultDTO, VerificationResultDTO
 
+# İleride eklenecek servisler için arayüz
 
 class EmailVerifierProvider(ABC):
     @abstractmethod

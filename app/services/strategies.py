@@ -17,6 +17,7 @@ LABELED_PHONE_REGEX = re.compile(
     re.IGNORECASE,
 )
 
+#mailto:, tel:, wa.me/ linkleri ayıklar
 
 class ExtractionStrategy(ABC):
     @abstractmethod

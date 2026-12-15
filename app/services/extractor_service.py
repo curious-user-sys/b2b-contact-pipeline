@@ -13,6 +13,8 @@ from app.services.strategies import (
     WhatsAppLinkStrategy,
 )
 
+# Dışarıdan gelen HTML veya düz metni parsel ile parçalayarak PageDocument oluşturur
+# ve mükerrer bulguları tekilleştirir.
 
 def default_strategies() -> list[ExtractionStrategy]:
     return [

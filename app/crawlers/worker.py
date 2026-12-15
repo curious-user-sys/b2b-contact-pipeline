@@ -13,6 +13,7 @@ async def run_worker_batch(
     batch_size: int = 5,
     service: ContactPipelineService | None = None,
     worker_label: str = "WORKER",
+    crawl_mode: str = "auto",
 ) -> dict[str, int]:
     own_service = service is None
     active_service = service or ContactPipelineService.create_isolated()
@@ -22,11 +23,24 @@ async def run_worker_batch(
             return {"claimed": 0, "status": 0}
 
         job_ids_csv = ",".join(str(j.job_id) for j in jobs)
-        print(f"[{worker_label}] {len(jobs)} iş alındı (job_ids={job_ids_csv}). Scrapy başlatılıyor...")
+        print(
+            f"[{worker_label}] {len(jobs)} iş alındı (job_ids={job_ids_csv}, mode={crawl_mode}). "
+            f"Scrapy başlatılıyor..."
+        )
 
         proc = await asyncio.to_thread(
             subprocess.run,
-            [sys.executable, "-m", "scrapy", "crawl", "company_site", "-a", f"job_ids={job_ids_csv}"],
+            [
+                sys.executable,
+                "-m",
+                "scrapy",
+                "crawl",
+                "company_site",
+                "-a",
+                f"job_ids={job_ids_csv}",
+                "-a",
+                f"crawl_mode={crawl_mode}",
+            ],
             check=False,
         )
         if proc.returncode != 0:
@@ -47,6 +61,7 @@ async def _worker_async_loop(
     batch_size: int,
     poll: bool,
     poll_interval: float,
+    crawl_mode: str,
     stop_event: threading.Event,
 ) -> dict[str, int]:
     label = f"WORKER-{worker_id}"
@@ -60,6 +75,7 @@ async def _worker_async_loop(
                 batch_size=batch_size,
                 service=service,
                 worker_label=label,
+                crawl_mode=crawl_mode,
             )
             if stats["claimed"] == 0:
                 if not poll:
@@ -86,6 +102,7 @@ def _worker_thread_entry(
     batch_size: int,
     poll: bool,
     poll_interval: float,
+    crawl_mode: str,
     stop_event: threading.Event,
 ) -> dict[str, int]:
     return asyncio.run(
@@ -94,6 +111,7 @@ def _worker_thread_entry(
             batch_size=batch_size,
             poll=poll,
             poll_interval=poll_interval,
+            crawl_mode=crawl_mode,
             stop_event=stop_event,
         )
     )
@@ -104,6 +122,7 @@ def run_threaded_workers(
     batch_size: int = 2,
     poll: bool = False,
     poll_interval: float = 3.0,
+    crawl_mode: str = "auto",
 ) -> dict[str, object]:
     stop_event = threading.Event()
     prev_sigint = None
@@ -130,6 +149,7 @@ def run_threaded_workers(
                     batch_size,
                     poll,
                     poll_interval,
+                    crawl_mode,
                     stop_event,
                 )
                 for worker_id in range(1, workers + 1)
@@ -157,6 +177,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Redis/Celery'siz Çoklu Thread Crawl Worker Runner")
     parser.add_argument("--workers", type=int, default=2, help="Paralel worker thread sayısı")
     parser.add_argument("--batch-size", type=int, default=2, help="Her thread'in tek seferde alacağı iş sayısı")
+    parser.add_argument(
+        "--crawl-mode",
+        choices=("auto", "scrapy", "crawl4ai"),
+        default="auto",
+        help="Tarama modu (auto=Scrapy+JS fallback, scrapy=sadece HTTP, crawl4ai=doğrudan tarayıcı)",
+    )
     parser.add_argument("--poll", action="store_true", help="Kuyruk boşalsa bile yeni iş bekle")
     parser.add_argument("--poll-interval", type=float, default=3.0, help="Boş kuyrukta bekleme süresi (sn)")
     args = parser.parse_args()
@@ -166,6 +192,7 @@ def main() -> None:
         batch_size=args.batch_size,
         poll=args.poll,
         poll_interval=args.poll_interval,
+        crawl_mode=args.crawl_mode,
     )
     print(f"[RUNNER] Tamamlandı: {summary}")
 

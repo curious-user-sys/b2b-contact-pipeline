@@ -8,6 +8,9 @@ from app.repositories.contact_repo import ContactRepository
 from app.schemas import CrawlJobDTO, ExportRowDTO
 from app.services.normalizers import canonical_host
 
+# Asenkron oturum (AsyncSession) yaşam döngüsünü yönetir
+# DB'yi dış katmanlardam izole eder
+# worker thread'ler için create_isolated() ile izole bağlantı havuzu üretir.
 
 class ContactPipelineService:
     def __init__(

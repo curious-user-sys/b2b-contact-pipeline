@@ -10,6 +10,8 @@ PRIORITY_KEYWORDS_REGEX = re.compile(
     re.IGNORECASE,
 )
 
+#Ham e-posta, telefon -> E164 format
+#URL yoluna bakarak sayfa türünü (/impressum, /contact, /team) belirler
 
 def canonical_host(netloc: str) -> str:
     return netloc.lower().removeprefix("www.")
