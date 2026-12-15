@@ -1,0 +1,42 @@
+# 1. Güvenli .gitignore oluştur
+cat << 'EOF' > .gitignore
+# Ortam ve gizli bilgiler
+.env
+.env.*
+!.env.example
+
+# Sanal ortam
+.venv/
+venv/
+
+# Python önbellekleri
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+storage/
+
+# Üretilen veri çıktıları ve loglar
+/exports/
+*.log
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+EOF
+
+# 2. Şifresiz örnek yapılandırma dosyası oluştur
+DB_USER=b2b_app
+DB_PASSWORD=CHANGE_ME
+DB_HOST=localhost
+DB_PORT=5432
+DB_NAME=b2b_contact_db
+EOF
+
+# 3. Bağımlılık listesini kaydet
+pip freeze > requirements.txt
+
+
+NOTLAR.TXTkodlar*.txt

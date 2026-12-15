@@ -1,0 +1,104 @@
+[
+  {
+    "code": "DE",
+    "name": "Germany",
+    "region": "DACH",
+    "enabled": true
+  },
+  {
+    "code": "AT",
+    "name": "Austria",
+    "region": "DACH",
+    "enabled": true
+  },
+  {
+    "code": "CH",
+    "name": "Switzerland",
+    "region": "DACH",
+    "enabled": true
+  },
+  {
+    "code": "IN",
+    "name": "India",
+    "region": "South Asia",
+    "enabled": true
+  },
+  {
+    "code": "AE",
+    "name": "United Arab Emirates",
+    "region": "MENA",
+    "enabled": true
+  },
+  {
+    "code": "SA",
+    "name": "Saudi Arabia",
+    "region": "MENA",
+    "enabled": true
+  },
+  {
+    "code": "EG",
+    "name": "Egypt",
+    "region": "MENA",
+    "enabled": true
+  },
+  {
+    "code": "MA",
+    "name": "Morocco",
+    "region": "MENA",
+    "enabled": true
+  },
+  {
+    "code": "ZA",
+    "name": "South Africa",
+    "region": "Africa",
+    "enabled": true
+  },
+  {
+    "code": "NG",
+    "name": "Nigeria",
+    "region": "Africa",
+    "enabled": true
+  },
+  {
+    "code": "KE",
+    "name": "Kenya",
+    "region": "Africa",
+    "enabled": true
+  },
+  {
+    "code": "GH",
+    "name": "Ghana",
+    "region": "Africa",
+    "enabled": true
+  },
+  {
+    "code": "TZ",
+    "name": "Tanzania",
+    "region": "Africa",
+    "enabled": true
+  },
+  {
+    "code": "KZ",
+    "name": "Kazakhstan",
+    "region": "CIS",
+    "enabled": true
+  },
+  {
+    "code": "UZ",
+    "name": "Uzbekistan",
+    "region": "CIS",
+    "enabled": true
+  },
+  {
+    "code": "KG",
+    "name": "Kyrgyzstan",
+    "region": "CIS",
+    "enabled": true
+  },
+  {
+    "code": "AM",
+    "name": "Armenia",
+    "region": "CIS",
+    "enabled": true
+  }
+]
