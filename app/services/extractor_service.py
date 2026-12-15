@@ -3,6 +3,7 @@ from parsel import Selector
 from app.schemas import ExtractedContactPointDTO, ExtractedPersonDTO, PageDocument, PageExtractionResultDTO
 from app.services.strategies import (
     ExtractionStrategy,
+    HtmlDecisionMakerStrategy,
     JsonLdContactStrategy,
     JsonLdPersonStrategy,
     MailtoLinkStrategy,
@@ -30,7 +31,7 @@ def default_strategies() -> list[ExtractionStrategy]:
 
 
 def default_person_strategies() -> list[PersonExtractionStrategy]:
-    return [JsonLdPersonStrategy()]
+    return [JsonLdPersonStrategy(), HtmlDecisionMakerStrategy()]
 
 
 class ContactExtractorService:
