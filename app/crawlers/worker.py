@@ -1,12 +1,70 @@
 import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 import signal
 import subprocess
 import sys
 import threading
 
 from app.services.pipeline_service import ContactPipelineService
+
+
+def parse_targets_file(file_path: str | Path) -> list[tuple[str, str | None, str | None]]:
+    """
+    Metin dosyasından hedef listesini okur.
+    Desteklenen satır biçimleri:
+      - https://example.com
+      - https://example.com | Example Ltd | DE
+      - https://example.com,Example Ltd,DE
+    """
+    path = Path(file_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Hedef link dosyası bulunamadı: {path}")
+
+    targets: list[tuple[str, str | None, str | None]] = []
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+
+        sep = "|" if "|" in line else ("," if "," in line else None)
+        if sep:
+            parts = [p.strip() for p in line.split(sep)]
+            url = parts[0]
+            company_name = parts[1] if len(parts) > 1 and parts[1] else None
+            country_code = parts[2].upper()[:2] if len(parts) > 2 and parts[2] else None
+        else:
+            url = line
+            company_name = None
+            country_code = None
+
+        if not url.startswith(("http://", "https://")):
+            url = f"https://{url}"
+        targets.append((url, company_name, country_code))
+
+    return targets
+
+
+async def enqueue_targets_from_file(file_path: str | Path) -> int:
+    targets = parse_targets_file(file_path)
+    if not targets:
+        print(f"[INPUT] {file_path} içinde geçerli URL bulunamadı.")
+        return 0
+
+    enqueued_count = 0
+    async with ContactPipelineService.create_isolated() as service:
+        for url, company_name, country_code in targets:
+            company_id, job_id = await service.enqueue_company(
+                url=url,
+                company_name=company_name,
+                country_code=country_code,
+            )
+            status_note = f"job_id={job_id}" if job_id else "zaten aktif iş var (atlandı)"
+            print(f"[INPUT] {url} -> company_id={company_id} ({status_note})")
+            if job_id:
+                enqueued_count += 1
+    return enqueued_count
 
 
 async def run_worker_batch(
@@ -175,6 +233,12 @@ def run_threaded_workers(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Redis/Celery'siz Çoklu Thread Crawl Worker Runner")
+    parser.add_argument(
+        "targets_file",
+        nargs="?",
+        default=None,
+        help="Başlangıçta kuyruğa eklenecek URL listesi (.txt)",
+    )
     parser.add_argument("--workers", type=int, default=2, help="Paralel worker thread sayısı")
     parser.add_argument("--batch-size", type=int, default=2, help="Her thread'in tek seferde alacağı iş sayısı")
     parser.add_argument(
@@ -186,6 +250,9 @@ def main() -> None:
     parser.add_argument("--poll", action="store_true", help="Kuyruk boşalsa bile yeni iş bekle")
     parser.add_argument("--poll-interval", type=float, default=3.0, help="Boş kuyrukta bekleme süresi (sn)")
     args = parser.parse_args()
+
+    if args.targets_file:
+        asyncio.run(enqueue_targets_from_file(args.targets_file))
 
     summary = run_threaded_workers(
         workers=args.workers,

@@ -12,7 +12,7 @@ from app.services.js_detector import load_js_domains, needs_js_fallback, resolve
 from app.services.normalizers import canonical_host, classify_page_type, is_priority_url
 from app.services.pipeline_service import ContactPipelineService
 
-DEFAULT_SEED_PATHS = ("/about", "/team", "/management", "/contact", "/kontakt", "/iletisim", "/impressum")
+DEFAULT_SEED_PATHS = ("/about", "/about-us", "/team", "/management", "/contact", "/contact-us", "/company/contact-us", "/company/about-us", "/kontakt", "/iletisim", "/impressum")
 MAX_PAGES_PER_COMPANY = 15
 DEFAULT_MAX_JS_PAGES_PER_COMPANY = 5
 

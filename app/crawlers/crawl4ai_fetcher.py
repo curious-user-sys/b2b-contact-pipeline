@@ -20,7 +20,7 @@ class Crawl4AIFetcher:
         self,
         max_concurrency: int = 2,
         page_timeout_ms: int = 30000,
-        delay_before_return_html: float = 0.5,
+        delay_before_return_html: float = 1.5,
         headless: bool = True,
     ) -> None:
         self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
@@ -46,7 +46,7 @@ class Crawl4AIFetcher:
             )
             self._run_config = CrawlerRunConfig(
                 cache_mode=CacheMode.BYPASS,
-                wait_until="networkidle",
+                wait_until="domcontentloaded",
                 page_timeout=self._page_timeout_ms,
                 delay_before_return_html=self._delay_before_return_html,
                 verbose=False,

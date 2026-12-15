@@ -97,4 +97,7 @@ def needs_js_fallback(
     if page_type in PRIORITY_PAGE_TYPES and link_count < 2 and has_script:
         return True, "priority_page_no_links_with_script"
 
+    if page_type in {"contact", "impressum"} and has_script:
+        return True, "contact_page_zero_extraction_with_script"
+
     return False, "ok"

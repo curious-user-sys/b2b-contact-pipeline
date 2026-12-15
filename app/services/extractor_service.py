@@ -3,9 +3,11 @@ from parsel import Selector
 from app.schemas import ExtractedContactPointDTO, ExtractedPersonDTO, PageDocument, PageExtractionResultDTO
 from app.services.strategies import (
     ExtractionStrategy,
+    JsonLdContactStrategy,
     JsonLdPersonStrategy,
     MailtoLinkStrategy,
     PersonExtractionStrategy,
+    SameDomainHtmlEmailStrategy,
     TelLinkStrategy,
     TextEmailRegexStrategy,
     TextPhoneRegexStrategy,
@@ -13,17 +15,17 @@ from app.services.strategies import (
     WhatsAppLinkStrategy,
 )
 
-# Dışarıdan gelen HTML veya düz metni parsel ile parçalayarak PageDocument oluşturur
-# ve mükerrer bulguları tekilleştirir.
 
 def default_strategies() -> list[ExtractionStrategy]:
     return [
         MailtoLinkStrategy(),
         TelLinkStrategy(),
         WhatsAppLinkStrategy(),
+        JsonLdContactStrategy(),
         TextEmailRegexStrategy(),
         TextWhatsAppRegexStrategy(),
         TextPhoneRegexStrategy(),
+        SameDomainHtmlEmailStrategy(),
     ]
 
 

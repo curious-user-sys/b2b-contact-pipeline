@@ -1,11 +1,17 @@
 import json
 import re
 from abc import ABC, abstractmethod
+from urllib.parse import urlparse
 
 from parsel import Selector
 
 from app.schemas import ExtractedContactPointDTO, ExtractedPersonDTO, PageDocument
-from app.services.normalizers import extract_whatsapp_number, normalize_email, normalize_phone
+from app.services.normalizers import (
+    canonical_host,
+    extract_whatsapp_number,
+    normalize_email,
+    normalize_phone,
+)
 
 EMAIL_REGEX = re.compile(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b")
 LABELED_WHATSAPP_REGEX = re.compile(
@@ -16,8 +22,22 @@ LABELED_PHONE_REGEX = re.compile(
     r"(?:Tel(?:efon)?|Phone|Fon|GSM|Mobil|Cep|Santral)\s*[:.\-–\s]*(\+?[0-9][0-9\s().\-/]{6,22}[0-9])",
     re.IGNORECASE,
 )
+COMMON_SECOND_LEVEL_TLDS = {"com.tr", "org.tr", "net.tr", "gov.tr", "co.uk", "org.uk", "com.au", "com.br"}
 
-#mailto:, tel:, wa.me/ linkleri ayıklar
+
+def _is_same_domain(email_domain: str, host: str) -> bool:
+    if not host or not email_domain:
+        return False
+    if email_domain == host or email_domain.endswith(f".{host}"):
+        return True
+    if (
+        host.count(".") >= 2
+        and host.endswith(f".{email_domain}")
+        and email_domain not in COMMON_SECOND_LEVEL_TLDS
+    ):
+        return True
+    return False
+
 
 class ExtractionStrategy(ABC):
     @abstractmethod
@@ -61,6 +81,55 @@ class WhatsAppLinkStrategy(ExtractionStrategy):
         return results
 
 
+class JsonLdContactStrategy(ExtractionStrategy):
+    """Schema.org JSON-LD bloklarından (Organization, ContactPoint, Person) email ve telephone çıkarır."""
+
+    def _collect_strings(self, val) -> list[str]:
+        if isinstance(val, str) and val.strip():
+            return [val.strip()]
+        if isinstance(val, list):
+            return [v.strip() for v in val if isinstance(v, str) and v.strip()]
+        return []
+
+    def _walk(self, node, country_code: str | None, results: list[ExtractedContactPointDTO]) -> None:
+        if isinstance(node, list):
+            for item in node:
+                self._walk(item, country_code, results)
+            return
+        if not isinstance(node, dict):
+            return
+
+        for raw_email in self._collect_strings(node.get("email")):
+            if norm := normalize_email(raw_email):
+                results.append(
+                    ExtractedContactPointDTO("email", raw_email, norm, "json_ld_contact", 0.96)
+                )
+
+        for key in ("telephone", "phone"):
+            for raw_phone in self._collect_strings(node.get(key)):
+                if norm := normalize_phone(raw_phone, country_code):
+                    results.append(
+                        ExtractedContactPointDTO("phone", raw_phone, norm, "json_ld_contact", 0.95)
+                    )
+
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                self._walk(value, country_code, results)
+
+    def extract(self, doc: PageDocument) -> list[ExtractedContactPointDTO]:
+        if not doc.html:
+            return []
+        selector = Selector(text=doc.html)
+        found: list[ExtractedContactPointDTO] = []
+        for raw_json in selector.xpath('//script[@type="application/ld+json"]/text()').getall():
+            try:
+                parsed = json.loads(raw_json.strip())
+            except json.JSONDecodeError:
+                continue
+            self._walk(parsed, doc.country_code, found)
+        return found
+
+
 class TextEmailRegexStrategy(ExtractionStrategy):
     def extract(self, doc: PageDocument) -> list[ExtractedContactPointDTO]:
         return [
@@ -68,6 +137,26 @@ class TextEmailRegexStrategy(ExtractionStrategy):
             for m in EMAIL_REGEX.findall(doc.visible_text)
             if (norm := normalize_email(m))
         ]
+
+
+class SameDomainHtmlEmailStrategy(ExtractionStrategy):
+    """Ham HTML/script/attribute içinde gömülü, yalnızca sitenin kendi domainine ait e-postaları yakalar."""
+
+    def extract(self, doc: PageDocument) -> list[ExtractedContactPointDTO]:
+        if not doc.html or not doc.url:
+            return []
+        host = canonical_host(urlparse(doc.url).netloc).split(":")[0]
+        results: list[ExtractedContactPointDTO] = []
+        for m in EMAIL_REGEX.findall(doc.html):
+            norm = normalize_email(m)
+            if not norm:
+                continue
+            email_domain = norm.split("@", 1)[1]
+            if _is_same_domain(email_domain, host):
+                results.append(
+                    ExtractedContactPointDTO("email", m, norm, "html_same_domain_email", 0.85)
+                )
+        return results
 
 
 class TextWhatsAppRegexStrategy(ExtractionStrategy):
