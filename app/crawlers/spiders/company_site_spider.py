@@ -1,4 +1,5 @@
-from collections import defaultdict, deque
+from collections import defaultdict
+import heapq
 from urllib.parse import urljoin, urlparse
 
 from parsel import Selector
@@ -9,12 +10,23 @@ from app.crawlers.items import ContactPointScrapyItem, PersonScrapyItem
 from app.schemas import CrawlJobDTO, PageExtractionResultDTO
 from app.services.extractor_service import ContactExtractorService
 from app.services.js_detector import load_js_domains, needs_js_fallback, resolve_crawl_mode
-from app.services.normalizers import canonical_host, classify_page_type, is_priority_url
+from app.services.normalizers import (
+    allowed_languages_for_job,
+    canonical_host,
+    classify_page_type,
+    extract_lang_prefix,
+    score_candidate_link,
+)
 from app.services.pipeline_service import ContactPipelineService
 
-DEFAULT_SEED_PATHS = ("/about", "/about-us", "/team", "/management", "/contact", "/contact-us", "/company/contact-us", "/company/about-us", "/kontakt", "/iletisim", "/impressum")
+DEFAULT_SEED_PATHS = ("/contact", "/about", "/team", "/impressum", "/iletisim")
 MAX_PAGES_PER_COMPANY = 15
 DEFAULT_MAX_JS_PAGES_PER_COMPANY = 5
+MAX_DISCOVERED_LINKS_PER_PAGE = 10
+THIRD_PARTY_REDIRECT_HOSTS = {
+    "linkedin.com", "facebook.com", "instagram.com", "twitter.com", "x.com",
+    "youtube.com", "google.com", "apple.com", "microsoft.com",
+}
 
 
 class CompanySiteSpider(scrapy.Spider):
@@ -44,6 +56,8 @@ class CompanySiteSpider(scrapy.Spider):
         self.js_rendered_urls: set[str] = set()
         self.company_page_counts: dict[int, int] = defaultdict(int)
         self.company_js_counts: dict[int, int] = defaultdict(int)
+        self.company_allowed_hosts: dict[int, set[str]] = defaultdict(set)
+        self.company_preferred_langs: dict[int, str | None] = {}
         self.active_job_ids: list[int] = []
 
         self.js_domains = load_js_domains()
@@ -55,6 +69,43 @@ class CompanySiteSpider(scrapy.Spider):
         if self.js_fetcher is None:
             self.js_fetcher = Crawl4AIFetcher(max_concurrency=2)
         return self.js_fetcher
+
+    def _register_company_host(self, company_id: int, url: str, html: str = "") -> None:
+        host = canonical_host(urlparse(url).netloc)
+        if host and host.split(":")[0] not in THIRD_PARTY_REDIRECT_HOSTS:
+            self.company_allowed_hosts[company_id].add(host)
+
+        if company_id not in self.company_preferred_langs or self.company_preferred_langs[company_id] is None:
+            lang = extract_lang_prefix(url)
+            if lang:
+                self.company_preferred_langs[company_id] = lang
+
+        if html:
+            sel = Selector(text=html)
+            canonical_href = sel.css('link[rel="canonical"]::attr(href)').get() or sel.css(
+                'meta[property="og:url"]::attr(content)'
+            ).get()
+            if canonical_href:
+                can_parsed = urlparse(urljoin(url, canonical_href.strip()))
+                can_host = canonical_host(can_parsed.netloc)
+                if can_host and can_host.split(":")[0] not in THIRD_PARTY_REDIRECT_HOSTS:
+                    self.company_allowed_hosts[company_id].add(can_host)
+                    if not self.company_preferred_langs.get(company_id):
+                        can_lang = extract_lang_prefix(canonical_href)
+                        if can_lang:
+                            self.company_preferred_langs[company_id] = can_lang
+
+    def _is_host_allowed(self, company_id: int, candidate_host: str) -> bool:
+        allowed = self.company_allowed_hosts[company_id]
+        if candidate_host in allowed:
+            return True
+        # Marka içi TLD yönlendirmesi (ör. havelsan.com.tr -> havelsan.com)
+        cand_label = candidate_host.split(":")[0].split(".")[0]
+        if len(cand_label) >= 4:
+            for ah in allowed:
+                if ah.split(":")[0].split(".")[0] == cand_label:
+                    return True
+        return False
 
     def _build_items(
         self,
@@ -99,36 +150,77 @@ class CompanySiteSpider(scrapy.Spider):
         return items
 
     def _discover_priority_links(
-        self, base_url: str, html: str, target_canonical_host: str
-    ) -> list[str]:
+        self,
+        company_id: int,
+        base_url: str,
+        html: str,
+        country_code: str | None,
+    ) -> list[tuple[int, str]]:
+        """Anchor metni + DOM konumu + URL puanlamasıyla en yüksek öncelikli sayfa linklerini döndürür."""
         if not html:
             return []
         selector = Selector(text=html)
-        discovered: list[str] = []
-        for href in selector.css("a::attr(href)").getall():
-            next_url = urljoin(base_url, href.strip())
+        allowed_langs = allowed_languages_for_job(
+            self.company_preferred_langs.get(company_id), country_code
+        )
+        best_scores: dict[str, int] = {}
+
+        for anchor in selector.xpath("//a[@href]"):
+            href = (anchor.attrib.get("href") or "").strip()
+            if not href or href.startswith(("#", "mailto:", "tel:", "javascript:")):
+                continue
+
+            next_url = urljoin(base_url, href)
             parsed = urlparse(next_url)
-            if (
-                parsed.scheme in ("http", "https")
-                and canonical_host(parsed.netloc) == target_canonical_host
-            ):
-                norm = f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
-                if norm not in self.visited_urls and is_priority_url(norm):
-                    self.visited_urls.add(norm)
-                    discovered.append(norm)
-        return discovered
+            if parsed.scheme not in ("http", "https"):
+                continue
+
+            cand_host = canonical_host(parsed.netloc)
+            if not self._is_host_allowed(company_id, cand_host):
+                continue
+
+            norm = f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
+            if norm in self.visited_urls:
+                continue
+
+            anchor_text = " ".join(anchor.xpath(".//text()").getall()).strip()
+            if not anchor_text:
+                anchor_text = (anchor.attrib.get("aria-label") or anchor.attrib.get("title") or "").strip()
+
+            in_footer = bool(anchor.xpath("ancestor::footer"))
+            in_nav = bool(anchor.xpath("ancestor::nav or ancestor::header"))
+
+            score = score_candidate_link(
+                url=norm,
+                anchor_text=anchor_text,
+                in_footer=in_footer,
+                in_nav=in_nav,
+                allowed_langs=allowed_langs,
+            )
+            if score > best_scores.get(norm, 0):
+                best_scores[norm] = score
+
+        ranked = sorted(best_scores.items(), key=lambda kv: kv[1], reverse=True)
+        selected: list[tuple[int, str]] = []
+        for norm_url, score in ranked[:MAX_DISCOVERED_LINKS_PER_PAGE]:
+            self.visited_urls.add(norm_url)
+            selected.append((score, norm_url))
+        return selected
 
     async def _crawl_job_direct_crawl4ai(self, job: CrawlJobDTO):
-        target_host = canonical_host(urlparse(job.target_url).netloc)
-        queue: deque[str] = deque()
+        self._register_company_host(job.company_id, job.target_url)
+        # Max-heap (negatif skor) ile en yüksek puanlı sayfaları önce tara
+        heap: list[tuple[int, int, str]] = []
+        seq = 0
         root_norm = job.target_url.rstrip("/")
         if root_norm not in self.visited_urls:
             self.visited_urls.add(root_norm)
-            queue.append(job.target_url)
+            heapq.heappush(heap, (-1000, seq, job.target_url))
+            seq += 1
 
         fetcher = self._get_js_fetcher()
-        while queue and self.company_js_counts[job.company_id] < self.max_js_pages_per_company:
-            current_url = queue.popleft()
+        while heap and self.company_js_counts[job.company_id] < self.max_js_pages_per_company:
+            _, _, current_url = heapq.heappop(heap)
             norm_url = current_url.rstrip("/")
             if norm_url in self.js_rendered_urls:
                 continue
@@ -144,17 +236,22 @@ class CompanySiteSpider(scrapy.Spider):
                 )
                 continue
 
-            page_type = classify_page_type(current_url)
+            effective_url = rendered.url or current_url
+            self._register_company_host(job.company_id, effective_url, rendered.html)
+            page_type = classify_page_type(effective_url)
             result = self.extractor.extract_all(
-                url=current_url,
+                url=effective_url,
                 country_code=job.country_code,
                 html=rendered.html,
             )
-            for item in self._build_items(job.company_id, job.job_id, current_url, page_type, result):
+            for item in self._build_items(job.company_id, job.job_id, effective_url, page_type, result):
                 yield item
 
-            for next_url in self._discover_priority_links(current_url, rendered.html, target_host):
-                queue.append(next_url)
+            for score, next_url in self._discover_priority_links(
+                job.company_id, effective_url, rendered.html, job.country_code
+            ):
+                heapq.heappush(heap, (-score, seq, next_url))
+                seq += 1
 
     async def start(self):
         jobs: list[CrawlJobDTO] = []
@@ -169,19 +266,11 @@ class CompanySiteSpider(scrapy.Spider):
             )
             jobs = [job]
 
-        allowed: set[str] = set()
-        for job in jobs:
-            host_only = urlparse(job.target_url).netloc.lower().split(":")[0]
-            allowed.add(host_only)
-            allowed.add(
-                host_only.removeprefix("www.") if host_only.startswith("www.") else f"www.{host_only}"
-            )
-        self.allowed_domains = list(allowed)
-
         for job in jobs:
             if job.job_id:
                 self.active_job_ids.append(job.job_id)
 
+            self._register_company_host(job.company_id, job.target_url)
             target_host = canonical_host(urlparse(job.target_url).netloc)
             effective_mode = resolve_crawl_mode(
                 domain=target_host,
@@ -199,14 +288,13 @@ class CompanySiteSpider(scrapy.Spider):
                 "company_id": job.company_id,
                 "job_id": job.job_id,
                 "country_code": job.country_code,
-                "canonical_host": target_host,
                 "effective_mode": effective_mode,
             }
             root_norm = job.target_url.rstrip("/")
             if root_norm not in self.visited_urls:
                 self.visited_urls.add(root_norm)
                 yield scrapy.Request(
-                    url=job.target_url, callback=self.parse_page, meta=dict(meta), priority=5
+                    url=job.target_url, callback=self.parse_page, meta=dict(meta), priority=100
                 )
 
             for path in DEFAULT_SEED_PATHS:
@@ -220,6 +308,7 @@ class CompanySiteSpider(scrapy.Spider):
     async def parse_page(self, response):
         company_id = response.meta["company_id"]
         job_id = response.meta["job_id"]
+        country_code = response.meta["country_code"]
         effective_mode = response.meta.get("effective_mode", "auto")
         if self.company_page_counts[company_id] >= MAX_PAGES_PER_COMPANY:
             return
@@ -230,9 +319,10 @@ class CompanySiteSpider(scrapy.Spider):
             return
 
         html = response.text
+        self._register_company_host(company_id, response.url, html)
         page_type = classify_page_type(response.url)
         result = self.extractor.extract_all(
-            url=response.url, country_code=response.meta["country_code"], html=html
+            url=response.url, country_code=country_code, html=html
         )
 
         norm_url = response.url.rstrip("/")
@@ -254,9 +344,10 @@ class CompanySiteSpider(scrapy.Spider):
                 rendered = await self._get_js_fetcher().fetch(response.url)
                 if rendered.success and rendered.html:
                     html = rendered.html
+                    self._register_company_host(company_id, rendered.url or response.url, html)
                     result = self.extractor.extract_all(
-                        url=response.url,
-                        country_code=response.meta["country_code"],
+                        url=rendered.url or response.url,
+                        country_code=country_code,
                         html=html,
                     )
                 else:
@@ -270,15 +361,14 @@ class CompanySiteSpider(scrapy.Spider):
         clean_meta = {
             "company_id": company_id,
             "job_id": job_id,
-            "country_code": response.meta["country_code"],
-            "canonical_host": response.meta["canonical_host"],
+            "country_code": country_code,
             "effective_mode": effective_mode,
         }
-        for next_url in self._discover_priority_links(
-            response.url, html, clean_meta["canonical_host"]
+        for score, next_url in self._discover_priority_links(
+            company_id, response.url, html, country_code
         ):
             yield scrapy.Request(
-                url=next_url, callback=self.parse_page, meta=dict(clean_meta), priority=8
+                url=next_url, callback=self.parse_page, meta=dict(clean_meta), priority=score
             )
 
     async def closed(self, reason):

@@ -61,19 +61,20 @@ class Crawl4AIFetcher:
             try:
                 result = await self._crawler.arun(url=url, config=self._run_config)
                 html = getattr(result, "html", None) or ""
+                final_url = getattr(result, "redirected_url", None) or getattr(result, "url", None) or url
                 status_code = getattr(result, "status_code", None)
                 err = str(getattr(result, "error_message", None) or "")
 
                 if getattr(result, "success", False) and html:
-                    return RenderedPageResult(url=url, html=html, success=True)
+                    return RenderedPageResult(url=final_url, html=html, success=True)
 
                 # Küçük ama geçerli HTML sayfalarda Tier-3 Structural false-positive kurtarması
                 is_structural_fp = "Blocked by anti-bot protection: Structural:" in err
                 if is_structural_fp and html and (status_code is None or status_code < 400):
-                    return RenderedPageResult(url=url, html=html, success=True)
+                    return RenderedPageResult(url=final_url, html=html, success=True)
 
                 return RenderedPageResult(
-                    url=url,
+                    url=final_url,
                     html=html,
                     success=False,
                     error=err or "empty_rendered_html",

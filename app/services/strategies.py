@@ -8,6 +8,7 @@ from parsel import Selector
 from app.schemas import ExtractedContactPointDTO, ExtractedPersonDTO, PageDocument
 from app.services.normalizers import (
     canonical_host,
+    classify_page_type,
     extract_whatsapp_number,
     normalize_email,
     normalize_phone,
@@ -24,6 +25,58 @@ LABELED_PHONE_REGEX = re.compile(
 )
 COMMON_SECOND_LEVEL_TLDS = {"com.tr", "org.tr", "net.tr", "gov.tr", "co.uk", "org.uk", "com.au", "com.br"}
 
+ACADEMIC_PREFIX_RE = re.compile(
+    r"^(?:Prof\.|Doç\.|Yrd\.|Dr\.|Av\.|Müh\.|Dipl\.-Ing\.|Dipl\.-Kfm\.|Mag\.)\s*",
+    re.IGNORECASE,
+)
+NAME_PARTICLES = {"von", "van", "de", "der", "den", "del", "la", "le", "al", "el", "bin", "ibn"}
+NAME_WORD_RE = re.compile(
+    r"^(?:[A-ZÇĞİÖŞÜÄÖÜẞ][a-zçğıöşüäöüß'\-]+|[A-ZÇĞİÖŞÜÄÖÜẞ]{2,}(?:['\-][A-ZÇĞİÖŞÜÄÖÜẞ]{2,})?)$"
+)
+BLOCKED_NAME_TOKENS = {
+    "gmbh", "ag", "se", "kg", "ohg", "ltd", "inc", "corp", "holding", "group", "gruppe",
+    "kontakt", "contact", "impressum", "imprint", "datenschutz", "privacy", "cookie", "çerez",
+    "amtsgericht", "registergericht", "handelsregister", "straße", "strasse", "platz",
+    "weg", "allee", "bulvarı", "caddesi", "mahallesi", "ankara", "istanbul", "münchen",
+    "berlin", "hamburg", "köln", "telefon", "telefonlar", "adres", "fax", "email", "e-mail",
+    "vorsitzender", "aufsichtsrat", "geschäftsführer", "geschäftsführerin", "geschäftsführung",
+    "vorstand", "vorstandsmitglieder", "director", "directors", "manager", "ceo", "cto", "cfo",
+    "coo", "cmo", "cio", "ciso", "chief", "officer", "president", "vice", "founder", "head",
+    "genel", "müdür", "müdürü", "yardımcısı", "kurul", "kurulu", "başkan", "başkanı", "vekili",
+    "üyesi", "üst", "yönetim", "ekibimiz", "hakkımızda", "kurumsal", "iletişim", "savunma",
+    "teknoloji", "sistemleri", "hizmetleri", "çözümler", "ürünler", "medya", "inovasyon",
+    "kariyer", "bülten", "dergi", "politikalar", "ayarları", "about", "team", "leadership",
+    "executive", "management", "company", "services", "products", "solutions", "legal",
+    "notice", "publisher", "register", "deutschland", "türkiye", "turkey", "germany",
+    "board", "partner", "global", "senior", "corporate", "financial", "technical", "operating",
+    "marketing", "sales", "human", "resources", "strategy", "operations", "information",
+    "security", "digital", "research", "development", "engineering", "more", "read", "view",
+    "learn", "discover", "explore", "contact", "detay", "detaylar", "özgeçmiş", "bio", "cv",
+}
+
+IMPRESSUM_ROLE_LABEL_RE = re.compile(
+    r"^(?:Vertretungsberechtigte[r]?\s+)?"
+    r"(Geschäftsführer(?:in)?|Geschäftsführung|Vorstandsmitglieder|Vorstand(?:svorsitzender)?|"
+    r"Inhaber(?:in)?|Managing\s+Director[s]?|Vertreten\s+durch)"
+    r"\s*[:\-–]\s*(.+)$",
+    re.IGNORECASE,
+)
+
+EXECUTIVE_TITLE_RE = re.compile(
+    r"\b(?:"
+    r"CEO|CTO|CFO|COO|CMO|CIO|CISO|CPO|CRO|"
+    r"Chief\s+[A-Za-z]+\s+Officer|"
+    r"(?:Co-)?Founder|Managing\s+Director|General\s+Manager|"
+    r"(?:Vice\s+)?President|VP\s+of\s+[A-Za-z\s]+|"
+    r"Head\s+of\s+[A-Za-z\s]+|Chairman|"
+    r"Geschäftsführer(?:in)?|Geschäftsführung|Vorstandsmitglieder|Vorstand(?:svorsitzender)?|Aufsichtsratsvorsitzender|"
+    r"(?:Mit)?Gründer(?:in)?|Prokurist(?:in)?|"
+    r"Genel\s+Müdür(?:\s+Yardımcısı)?|Yönetim\s+Kurulu\s+(?:Başkanı|Başkan\s+Vekili|Üyesi)|"
+    r"Kurucu(?:\s+Ortak)?|Direktör|İcra\s+Kurulu\s+(?:Başkanı|Üyesi)"
+    r")\b",
+    re.IGNORECASE,
+)
+
 
 def _is_same_domain(email_domain: str, host: str) -> bool:
     if not host or not email_domain:
@@ -37,6 +90,92 @@ def _is_same_domain(email_domain: str, host: str) -> bool:
     ):
         return True
     return False
+
+
+def _deobfuscate_emails(raw: str) -> str:
+    cleaned = (
+        raw.replace("\\u003e", ">")
+        .replace("\\u003c", "<")
+        .replace("\\u0022", '"')
+        .replace("\\u002f", "/")
+        .replace("\\u0040", "@")
+        .replace("&#64;", "@")
+        .replace("\\n", " ")
+        .replace("\\r", " ")
+        .replace("\\t", " ")
+    )
+    return re.sub(r"\s*(?:\[at\]|\(at\))\s*", "@", cleaned, flags=re.IGNORECASE)
+
+
+def _is_valid_person_name(raw_name: str) -> bool:
+    candidate = " ".join(raw_name.strip().split())
+    if not (5 <= len(candidate) <= 65):
+        return False
+    if any(ch in candidate for ch in ("@", "/", ":", "|", "(", ")", "[", "]", "{", "}", ",", ";")):
+        return False
+    if any(ch.isdigit() for ch in candidate):
+        return False
+
+    stripped = candidate
+    while True:
+        updated = ACADEMIC_PREFIX_RE.sub("", stripped).strip()
+        if updated == stripped:
+            break
+        stripped = updated
+
+    words = stripped.split()
+    if not (2 <= len(words) <= 4):
+        return False
+
+    for w in words:
+        wl = w.lower()
+        if wl in BLOCKED_NAME_TOKENS:
+            return False
+        if wl in NAME_PARTICLES:
+            continue
+        if not NAME_WORD_RE.match(w):
+            return False
+    return True
+
+
+THIRD_PARTY_ORG_SUFFIX_RE = re.compile(r"^(.+?)(?:,\s*|\s+at\s+)([^,]{2,40})$", re.IGNORECASE)
+REGION_OR_ROLE_TAIL_RE = re.compile(
+    r"\b(?:global|emea|apac|americas|europe|dach|turkey|türkiye|germany|deutschland|international|group|board)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_third_party_testimonial_title(cleaned: str, host: str) -> bool:
+    """'CEO, Klarna' veya 'Head of Localization, Alza' gibi müşteri referansı unvanlarını eler."""
+    m = THIRD_PARTY_ORG_SUFFIX_RE.match(cleaned)
+    if not m:
+        return False
+    head, tail = m.group(1).strip(), m.group(2).strip()
+    if not EXECUTIVE_TITLE_RE.search(head):
+        return False
+    if EXECUTIVE_TITLE_RE.search(tail) or REGION_OR_ROLE_TAIL_RE.search(tail):
+        return False
+    brand = host.split(":")[0].split(".")[0].lower() if host else ""
+    if brand and len(brand) >= 3 and brand in tail.lower():
+        return False
+    return len(tail.split()) <= 4
+
+
+def _is_executive_title_line(raw_line: str, host: str = "") -> bool:
+    cleaned = " ".join(raw_line.strip().split()).rstrip(":")
+    if not (2 <= len(cleaned) <= 85):
+        return False
+    if "@" in cleaned or "http" in cleaned.lower():
+        return False
+    if cleaned.endswith((".", "?", "!")):
+        return False
+    if len(cleaned.split()) > 9:
+        return False
+    if not EXECUTIVE_TITLE_RE.search(cleaned):
+        return False
+    if _is_third_party_testimonial_title(cleaned, host):
+        return False
+    return True
 
 
 class ExtractionStrategy(ABC):
@@ -100,7 +239,7 @@ class JsonLdContactStrategy(ExtractionStrategy):
             return
 
         for raw_email in self._collect_strings(node.get("email")):
-            if norm := normalize_email(raw_email):
+            if norm := normalize_email(_deobfuscate_emails(raw_email)):
                 results.append(
                     ExtractedContactPointDTO("email", raw_email, norm, "json_ld_contact", 0.96)
                 )
@@ -132,9 +271,10 @@ class JsonLdContactStrategy(ExtractionStrategy):
 
 class TextEmailRegexStrategy(ExtractionStrategy):
     def extract(self, doc: PageDocument) -> list[ExtractedContactPointDTO]:
+        cleaned_text = _deobfuscate_emails(doc.visible_text)
         return [
             ExtractedContactPointDTO("email", m, norm, "regex_text", 0.90)
-            for m in EMAIL_REGEX.findall(doc.visible_text)
+            for m in EMAIL_REGEX.findall(cleaned_text)
             if (norm := normalize_email(m))
         ]
 
@@ -147,7 +287,7 @@ class SameDomainHtmlEmailStrategy(ExtractionStrategy):
             return []
         host = canonical_host(urlparse(doc.url).netloc).split(":")[0]
         results: list[ExtractedContactPointDTO] = []
-        for m in EMAIL_REGEX.findall(doc.html):
+        for m in EMAIL_REGEX.findall(_deobfuscate_emails(doc.html)):
             norm = normalize_email(m)
             if not norm:
                 continue
@@ -230,3 +370,132 @@ class JsonLdPersonStrategy(PersonExtractionStrategy):
                 continue
             self._walk(parsed, found)
         return found
+
+
+class HtmlDecisionMakerStrategy(PersonExtractionStrategy):
+    """Impressum yasal temsilci satırları ve etiket-bağımsız ana gövde komşu satır eşleşmesiyle karar verici çıkarır."""
+
+    def _parse_role_and_names(
+        self, role: str, names_blob: str, method: str, confidence: float
+    ) -> list[ExtractedPersonDTO]:
+        people: list[ExtractedPersonDTO] = []
+        candidates = re.split(r"\s*(?:,|;|\bund\b|\band\b|&|\|)\s*", names_blob)
+        for cand in candidates:
+            cand = cand.strip(" .")
+            effective_role = role
+            paren_match = re.match(r"^(.+?)\s*\(([^()]{2,50})\)$", cand)
+            if paren_match:
+                cand = paren_match.group(1).strip()
+                effective_role = f"{role} - {paren_match.group(2).strip()}"
+            if _is_valid_person_name(cand):
+                people.append(
+                    ExtractedPersonDTO(
+                        full_name=cand,
+                        normalized_name=" ".join(cand.lower().split()),
+                        job_title=effective_role[:90],
+                        profile_url=None,
+                        extraction_method=method,
+                        raw_value=f"{effective_role}: {cand}"[:500],
+                        confidence=confidence,
+                    )
+                )
+        return people
+
+    def _extract_main_lines(self, selector: Selector) -> list[str]:
+        root = selector.xpath("//main")
+        scope = root[0] if root else selector.xpath("//body")
+        if not scope:
+            return []
+        texts = scope.xpath(
+            ".//text()[not(ancestor::script or ancestor::style or ancestor::noscript "
+            "or ancestor::header or ancestor::nav or ancestor::footer)]"
+        ).getall()
+        return [" ".join(t.split()) for t in texts if t.strip()]
+
+    def _extract_from_impressum_lines(self, lines: list[str]) -> list[ExtractedPersonDTO]:
+        people: list[ExtractedPersonDTO] = []
+        for idx, line in enumerate(lines):
+            match = IMPRESSUM_ROLE_LABEL_RE.match(line)
+            if match:
+                people.extend(
+                    self._parse_role_and_names(
+                        match.group(1).strip(), match.group(2).strip(), "html_impressum", 0.88
+                    )
+                )
+            elif (
+                re.match(
+                    r"^(?:Vertretungsberechtigte[r]?\s+)?(?:Geschäftsführer(?:in)?|Geschäftsführung|Vorstandsmitglieder|Vorstand|Vertreten\s+durch)\s*:?$",
+                    line,
+                    re.IGNORECASE,
+                )
+                and idx + 1 < len(lines)
+            ):
+                people.extend(
+                    self._parse_role_and_names(
+                        line.rstrip(":").strip(), lines[idx + 1], "html_impressum", 0.88
+                    )
+                )
+        return people
+
+    def _extract_from_adjacent_lines(self, lines: list[str], host: str = "") -> list[ExtractedPersonDTO]:
+        """Kartlar arası çapraz eşleşmeyi önleyerek (i += 2 + lookahead) komşu Unvan <-> İsim satırlarını eşler."""
+        people: list[ExtractedPersonDTO] = []
+        i = 0
+        n = len(lines)
+        while i < n - 1:
+            curr, nxt = lines[i], lines[i + 1]
+
+            # 1. Öncelik: Üstte İsim, altta Unvan (kart listelerinde standart düzen)
+            if _is_valid_person_name(curr) and _is_executive_title_line(nxt, host):
+                people.append(
+                    ExtractedPersonDTO(
+                        full_name=curr,
+                        normalized_name=" ".join(curr.lower().split()),
+                        job_title=nxt.rstrip(":")[:90],
+                        profile_url=None,
+                        extraction_method="html_adjacent_role",
+                        raw_value=f"{curr} - {nxt}"[:500],
+                        confidence=0.84,
+                    )
+                )
+                i += 2
+                continue
+
+            # 2. Üstte Unvan, altta İsim (ör. Impressum: "CEO" -> "Dr. Jaroslaw Kutylowski")
+            # Sonraki satırın (i+2) kendisi bir unvansa, curr yalnızca bölüm başlığıdır (ör. "Vorstand") -> atla.
+            next_has_own_title = (i + 2 < n) and _is_executive_title_line(lines[i + 2], host)
+            if (
+                not next_has_own_title
+                and _is_executive_title_line(curr, host)
+                and not _is_valid_person_name(curr)
+            ):
+                matched = self._parse_role_and_names(curr.rstrip(":"), nxt, "html_adjacent_role", 0.84)
+                if matched:
+                    people.extend(matched)
+                    i += 2
+                    continue
+
+            i += 1
+        return people
+
+    def extract(self, doc: PageDocument) -> list[ExtractedPersonDTO]:
+        if not doc.html:
+            return []
+        page_type = classify_page_type(doc.url)
+        text_lower = doc.visible_text.lower()
+        is_relevant_page = page_type in {"team", "about", "impressum", "contact"} or any(
+            k in text_lower for k in ("impressum", "geschäftsführer", "vorstandsmitglieder")
+        )
+        if not is_relevant_page:
+            return []
+
+        selector = Selector(text=doc.html)
+        lines = self._extract_main_lines(selector)
+        if not lines:
+            return []
+
+        results: list[ExtractedPersonDTO] = []
+        results.extend(self._extract_from_impressum_lines(lines))
+        host = canonical_host(urlparse(doc.url).netloc) if doc.url else ""
+        results.extend(self._extract_from_adjacent_lines(lines, host=host))
+        return results
