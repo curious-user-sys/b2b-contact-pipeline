@@ -1,22 +1,15 @@
 import asyncio
-from dataclasses import dataclass
 import os
 import time
 
+from app.crawlers.fetcher_base import PageFetcher, RenderedPageResult
+
 os.environ.setdefault("CRAWL4AI_NO_CLOUD_NOTICE", "1")
 
-
-@dataclass(frozen=True)
-class RenderedPageResult:
-    url: str
-    html: str = ""
-    success: bool = False
-    error: str | None = None
-    status_code: int | None = None
-    duration_s: float = 0.0
+__all__ = ["Crawl4AIFetcher", "PageFetcher", "RenderedPageResult"]
 
 
-class Crawl4AIFetcher:
+class Crawl4AIFetcher(PageFetcher):
     """Playwright/Chromium yaşam döngüsünü ve eşzamanlılık sınırını yöneten Crawl4AI istemcisi."""
 
     def __init__(
@@ -27,7 +20,7 @@ class Crawl4AIFetcher:
         headless: bool = True,
     ) -> None:
         self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
-        self._start_lock = asyncio.Lock()
+        self._lifecycle_lock = asyncio.Lock()
         self._page_timeout_ms = page_timeout_ms
         self._delay_before_return_html = delay_before_return_html
         self._headless = headless
@@ -37,7 +30,7 @@ class Crawl4AIFetcher:
     async def start(self) -> None:
         if self._crawler is not None:
             return
-        async with self._start_lock:
+        async with self._lifecycle_lock:
             if self._crawler is not None:
                 return
             from crawl4ai import AsyncWebCrawler, BrowserConfig, CacheMode, CrawlerRunConfig
@@ -66,7 +59,11 @@ class Crawl4AIFetcher:
                 result = await self._crawler.arun(url=url, config=self._run_config)
                 elapsed = round(time.perf_counter() - t0, 3)
                 html = getattr(result, "html", None) or ""
-                final_url = getattr(result, "redirected_url", None) or getattr(result, "url", None) or url
+                final_url = (
+                    getattr(result, "redirected_url", None)
+                    or getattr(result, "url", None)
+                    or url
+                )
                 status_code = getattr(result, "status_code", None)
                 err = str(getattr(result, "error_message", None) or "")
 
@@ -108,6 +105,7 @@ class Crawl4AIFetcher:
                 )
 
     async def aclose(self) -> None:
-        if self._crawler is not None:
-            await self._crawler.close()
-            self._crawler = None
+        async with self._lifecycle_lock:
+            if self._crawler is not None:
+                await self._crawler.close()
+                self._crawler = None

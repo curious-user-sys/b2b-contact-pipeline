@@ -3,9 +3,9 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from sqlalchemy import and_, exists, func, or_, select, text
-from sqlalchemy.orm import aliased
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.models.entities import Company, Contact, ContactPoint, CrawlJob, Evidence
 from app.schemas import CrawlJobDTO, ExportRowDTO
@@ -36,7 +36,10 @@ class ContactRepository:
             )
             .returning(Company.id)
         )
-        return await self.session.scalar(stmt)
+        company_id = await self.session.scalar(stmt)
+        if company_id is None:
+            raise RuntimeError(f"Company upsert kimlik döndürmedi: domain={domain}")
+        return company_id
 
     async def enqueue_crawl_job(
         self, company_id: int, target_url: str, status: str = "pending"
@@ -87,7 +90,13 @@ class ContactRepository:
         )
         rows = (await self.session.execute(stmt)).all()
         claimed: list[CrawlJobDTO] = []
+        # Aynı batch içinde bir şirkete ait birden fazla failed kayıt seçilirse
+        # uq_crawl_jobs_active_company ihlalini önlemek için şirket başına yalnızca ilkini al.
+        claimed_company_ids: set[int] = set()
         for job, company in rows:
+            if company.id in claimed_company_ids:
+                continue
+            claimed_company_ids.add(company.id)
             job.status = "running"
             job.attempts += 1
             job.started_at = now
@@ -179,6 +188,8 @@ class ContactRepository:
                     title_cond,
                 )
             )
+        if contact_id is None:
+            raise RuntimeError(f"Contact upsert kimlik döndürmedi: {clean_name}")
         return contact_id
 
     async def upsert_contact_point(
@@ -214,6 +225,8 @@ class ContactRepository:
                     ContactPoint.normalized_value == normalized_value,
                 )
             )
+        if cp_id is None:
+            raise RuntimeError(f"ContactPoint upsert kimlik döndürmedi: {normalized_value}")
         return cp_id
 
     def add_evidence(

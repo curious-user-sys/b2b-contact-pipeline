@@ -6,20 +6,21 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from app.database import AsyncSessionLocal, build_async_engine_and_sessionmaker
 from app.repositories.contact_repo import ContactRepository
 from app.schemas import CrawlJobDTO, ExportRowDTO
-from app.services.normalizers import canonical_host
+from app.services.url_utils import canonical_host
 
-# Asenkron oturum (AsyncSession) yaşam döngüsünü yönetir
-# DB'yi dış katmanlardam izole eder
-# worker thread'ler için create_isolated() ile izole bağlantı havuzu üretir.
 
 class ContactPipelineService:
+    """Asenkron oturum (AsyncSession) yaşam döngüsünü yönetir ve DB katmanını dışarıdan izole eder."""
+
     def __init__(
         self,
         session_factory: Callable[[], AsyncSession] = AsyncSessionLocal,
         owned_engine: AsyncEngine | None = None,
+        repository_factory: Callable[[AsyncSession], ContactRepository] = ContactRepository,
     ) -> None:
         self._session_factory = session_factory
         self._owned_engine = owned_engine
+        self._repository_factory = repository_factory
 
     @classmethod
     def create_isolated(cls, pool_size: int = 2) -> "ContactPipelineService":
@@ -29,6 +30,7 @@ class ContactPipelineService:
     async def aclose(self) -> None:
         if self._owned_engine is not None:
             await self._owned_engine.dispose()
+            self._owned_engine = None
 
     async def __aenter__(self) -> "ContactPipelineService":
         return self
@@ -42,7 +44,7 @@ class ContactPipelineService:
         clean_url = url.strip()
         domain = canonical_host(urlparse(clean_url).netloc)
         async with self._session_factory() as session:
-            repo = ContactRepository(session)
+            repo = self._repository_factory(session)
             company_id = await repo.upsert_company(
                 name=company_name or domain,
                 domain=domain,
@@ -61,7 +63,7 @@ class ContactPipelineService:
         clean_url = url.strip()
         domain = canonical_host(urlparse(clean_url).netloc)
         async with self._session_factory() as session:
-            repo = ContactRepository(session)
+            repo = self._repository_factory(session)
             company_id = await repo.upsert_company(
                 name=company_name or domain,
                 domain=domain,
@@ -83,14 +85,14 @@ class ContactPipelineService:
 
     async def claim_pending_jobs(self, batch_size: int = 5) -> list[CrawlJobDTO]:
         async with self._session_factory() as session:
-            repo = ContactRepository(session)
+            repo = self._repository_factory(session)
             jobs = await repo.claim_pending_jobs(batch_size=batch_size)
             await session.commit()
             return jobs
 
     async def get_jobs_by_ids(self, job_ids: list[int]) -> list[CrawlJobDTO]:
         async with self._session_factory() as session:
-            return await ContactRepository(session).get_jobs_by_ids(job_ids)
+            return await self._repository_factory(session).get_jobs_by_ids(job_ids)
 
     async def save_contact_point(
         self,
@@ -104,7 +106,7 @@ class ContactPipelineService:
         confidence: float,
     ) -> int:
         async with self._session_factory() as session:
-            repo = ContactRepository(session)
+            repo = self._repository_factory(session)
             cp_id = await repo.upsert_contact_point(
                 company_id=company_id,
                 point_type=point_type,
@@ -138,7 +140,7 @@ class ContactPipelineService:
         confidence: float,
     ) -> int:
         async with self._session_factory() as session:
-            repo = ContactRepository(session)
+            repo = self._repository_factory(session)
             contact_id = await repo.upsert_contact(
                 company_id=company_id,
                 full_name=full_name,
@@ -165,7 +167,7 @@ class ContactPipelineService:
         if not job_id:
             return
         async with self._session_factory() as session:
-            await ContactRepository(session).finish_crawl_job(
+            await self._repository_factory(session).finish_crawl_job(
                 job_id=job_id, status=status, error_message=error_message
             )
             await session.commit()
@@ -174,6 +176,6 @@ class ContactPipelineService:
         self, batch_size: int = 1000
     ) -> AsyncGenerator[ExportRowDTO, None]:
         async with self._session_factory() as session:
-            repo = ContactRepository(session)
+            repo = self._repository_factory(session)
             async for row in repo.iter_export_rows(batch_size=batch_size):
                 yield row

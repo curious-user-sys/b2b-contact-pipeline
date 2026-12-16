@@ -1,0 +1,37 @@
+# --- AVUSTURYA & DACH (Impressum + Yönetim Kurulu + Maskeli E-posta) ---
+https://www.strabag.com | STRABAG SE | AT
+https://www.voestalpine.com | voestalpine AG | AT
+https://www.knapp.com | KNAPP AG | AT
+https://www.palfinger.com | PALFINGER AG | AT
+https://www.beckhoff.com | Beckhoff Automation GmbH | DE
+https://www.trumpf.com | TRUMPF SE + Co. KG | DE
+https://www.celonis.com | Celonis SE | DE
+https://www.stadlerrail.com | Stadler Rail AG | CH
+https://www.u-blox.com | u-blox AG | CH
+
+# --- HİNDİSTAN (Leadership + WhatsApp Business + SaaS/IT) ---
+https://www.zoho.com | Zoho Corporation | IN
+https://www.freshworks.com | Freshworks Inc. | IN
+https://www.infosys.com | Infosys Limited | IN
+https://www.indiamart.com | IndiaMART InterMESH | IN
+https://www.tatatechnologies.com | Tata Technologies | IN
+
+# --- MENA (BAE, Suudi Arabistan, Mısır — Çok Dilli + WhatsApp) ---
+https://www.careem.com | Careem Networks | AE
+https://www.aramex.com | Aramex | AE
+https://www.elm.sa | Elm Company | SA
+https://www.swvl.com | Swvl Holdings | EG
+
+# --- AFRİKA & BDT / CIS (Güney Afrika, Nijerya, Kazakistan, Azerbaycan) ---
+https://www.naspers.com | Naspers Limited | ZA
+https://www.flutterwave.com | Flutterwave | NG
+https://kaspi.kz | Kaspi.kz | KZ
+https://www.pasha-holding.az | PASHA Holding | AZ
+
+# --- TÜRKİYE (Statik HTML + WhatsApp + JS/WAF Savunma Sanayii) ---
+https://www.aselsan.com | ASELSAN A.Ş. | TR
+https://www.roketsan.com.tr | ROKETSAN A.Ş. | TR
+https://www.tusas.com | TUSAŞ | TR
+https://www.vestel.com.tr | Vestel Elektronik | TR
+https://www.karel.com.tr | Karel Elektronik | TR
+https://www.akinsoft.com.tr | AKINSOFT | TR

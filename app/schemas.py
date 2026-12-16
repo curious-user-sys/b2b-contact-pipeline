@@ -1,14 +1,36 @@
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
+
+
+@dataclass(frozen=True)
+class RawDocument:
+    """Parser katmanına giren ham kaynak temsili (HTML, düz metin veya PDF gibi binary dokümanlar)."""
+
+    url: str
+    country_code: str | None = None
+    content_type: str = "text/html"
+    html: str | None = None
+    text: str | None = None
+    raw_bytes: bytes | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class PageDocument:
+    """Stratejilerin tükettiği normalize edilmiş doküman temsili."""
+
     url: str
     country_code: str | None = None
     html: str | None = None
     visible_text: str = ""
     links: list[str] = field(default_factory=list)
+    content_type: str = "text/html"
+    source_kind: str = "html"
+    raw_bytes: bytes | None = None
+    json_ld_blocks: tuple[Any, ...] = ()
+    main_text_lines: tuple[str, ...] = ()
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -33,9 +55,23 @@ class ExtractedPersonDTO:
 
 
 @dataclass(frozen=True)
+class ExtractedProductDTO:
+    name: str
+    normalized_name: str
+    category: str | None = None
+    sku_code: str | None = None
+    description: str | None = None
+    extraction_method: str = "pdf_catalog"
+    raw_value: str = ""
+    confidence: float = 0.80
+
+
+@dataclass(frozen=True)
 class PageExtractionResultDTO:
     contact_points: list[ExtractedContactPointDTO] = field(default_factory=list)
     people: list[ExtractedPersonDTO] = field(default_factory=list)
+    products: list[ExtractedProductDTO] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

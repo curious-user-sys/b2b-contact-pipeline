@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import signal
@@ -11,6 +12,25 @@ import time
 
 from app.crawlers.crawl_logger import CrawlTelemetryLogger, resolve_run_log_dir
 from app.services.pipeline_service import ContactPipelineService
+
+DEFAULT_SUBPROCESS_TIMEOUT_S = 600
+
+
+@dataclass(frozen=True)
+class TargetEntry:
+    url: str
+    company_name: str | None = None
+    country_code: str | None = None
+
+
+@dataclass(frozen=True)
+class WorkerConfig:
+    workers: int = 2
+    batch_size: int = 2
+    poll: bool = False
+    poll_interval: float = 3.0
+    crawl_mode: str = "auto"
+    subprocess_timeout_s: int | None = DEFAULT_SUBPROCESS_TIMEOUT_S
 
 
 def parse_targets_file(file_path: str | Path) -> list[tuple[str, str | None, str | None]]:
@@ -75,6 +95,7 @@ async def run_worker_batch(
     service: ContactPipelineService | None = None,
     worker_label: str = "WORKER",
     crawl_mode: str = "auto",
+    subprocess_timeout_s: int | None = DEFAULT_SUBPROCESS_TIMEOUT_S,
 ) -> dict[str, int]:
     own_service = service is None
     active_service = service or ContactPipelineService.create_isolated()
@@ -98,40 +119,53 @@ async def run_worker_batch(
         )
 
         child_env = {**os.environ, "CRAWL_LOG_DIR": str(run_dir)}
-        proc = await asyncio.to_thread(
-            subprocess.run,
-            [
-                sys.executable,
-                "-m",
-                "scrapy",
-                "crawl",
-                "company_site",
-                "-a",
-                f"job_ids={job_ids_csv}",
-                "-a",
-                f"crawl_mode={crawl_mode}",
-                "-a",
-                f"worker_id={worker_label}",
-            ],
-            env=child_env,
-            check=False,
-        )
+        cmd = [
+            sys.executable,
+            "-m",
+            "scrapy",
+            "crawl",
+            "company_site",
+            "-a",
+            f"job_ids={job_ids_csv}",
+            "-a",
+            f"crawl_mode={crawl_mode}",
+            "-a",
+            f"worker_id={worker_label}",
+        ]
+
+        returncode = 0
+        error_detail: str | None = None
+        try:
+            proc = await asyncio.to_thread(
+                subprocess.run,
+                cmd,
+                env=child_env,
+                check=False,
+                timeout=subprocess_timeout_s,
+            )
+            returncode = proc.returncode
+            if returncode != 0:
+                error_detail = f"Scrapy exit code: {returncode}"
+        except subprocess.TimeoutExpired:
+            returncode = -1
+            error_detail = f"Scrapy timeout ({subprocess_timeout_s}s)"
+
         batch_elapsed = round(time.perf_counter() - batch_t0, 3)
 
-        if proc.returncode != 0:
+        if returncode != 0:
             telemetry.log_worker_batch_done(
                 worker_label,
                 job_ids,
                 batch_elapsed,
                 success=False,
-                returncode=proc.returncode,
-                error=f"Scrapy exit code: {proc.returncode}",
+                returncode=returncode,
+                error=error_detail,
             )
             for job in jobs:
                 await active_service.complete_company_crawl(
                     job_id=job.job_id,
                     status="failed",
-                    error_message=f"Scrapy exit code: {proc.returncode}",
+                    error_message=error_detail,
                 )
         else:
             telemetry.log_worker_batch_done(
@@ -142,7 +176,7 @@ async def run_worker_batch(
                 returncode=0,
             )
 
-        return {"claimed": len(jobs), "status": proc.returncode}
+        return {"claimed": len(jobs), "status": returncode}
     finally:
         if own_service:
             await active_service.aclose()
@@ -150,10 +184,7 @@ async def run_worker_batch(
 
 async def _worker_async_loop(
     worker_id: int,
-    batch_size: int,
-    poll: bool,
-    poll_interval: float,
-    crawl_mode: str,
+    config: WorkerConfig,
     stop_event: threading.Event,
 ) -> dict[str, int]:
     label = f"WORKER-{worker_id}"
@@ -164,15 +195,16 @@ async def _worker_async_loop(
     async with ContactPipelineService.create_isolated() as service:
         while not stop_event.is_set():
             stats = await run_worker_batch(
-                batch_size=batch_size,
+                batch_size=config.batch_size,
                 service=service,
                 worker_label=label,
-                crawl_mode=crawl_mode,
+                crawl_mode=config.crawl_mode,
+                subprocess_timeout_s=config.subprocess_timeout_s,
             )
             if stats["claimed"] == 0:
-                if not poll:
+                if not config.poll:
                     break
-                await asyncio.to_thread(stop_event.wait, poll_interval)
+                await asyncio.to_thread(stop_event.wait, config.poll_interval)
                 continue
 
             total_claimed += stats["claimed"]
@@ -191,22 +223,10 @@ async def _worker_async_loop(
 
 def _worker_thread_entry(
     worker_id: int,
-    batch_size: int,
-    poll: bool,
-    poll_interval: float,
-    crawl_mode: str,
+    config: WorkerConfig,
     stop_event: threading.Event,
 ) -> dict[str, int]:
-    return asyncio.run(
-        _worker_async_loop(
-            worker_id=worker_id,
-            batch_size=batch_size,
-            poll=poll,
-            poll_interval=poll_interval,
-            crawl_mode=crawl_mode,
-            stop_event=stop_event,
-        )
-    )
+    return asyncio.run(_worker_async_loop(worker_id, config, stop_event))
 
 
 def run_threaded_workers(
@@ -215,7 +235,16 @@ def run_threaded_workers(
     poll: bool = False,
     poll_interval: float = 3.0,
     crawl_mode: str = "auto",
+    subprocess_timeout_s: int | None = DEFAULT_SUBPROCESS_TIMEOUT_S,
 ) -> dict[str, object]:
+    config = WorkerConfig(
+        workers=workers,
+        batch_size=batch_size,
+        poll=poll,
+        poll_interval=poll_interval,
+        crawl_mode=crawl_mode,
+        subprocess_timeout_s=subprocess_timeout_s,
+    )
     run_dir = resolve_run_log_dir()
     print(f"[LOG-DIR] Log klasörü: {run_dir}", flush=True)
 
@@ -236,18 +265,12 @@ def run_threaded_workers(
 
     worker_results: list[dict[str, int]] = []
     try:
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="crawl-worker") as executor:
+        with ThreadPoolExecutor(
+            max_workers=config.workers, thread_name_prefix="crawl-worker"
+        ) as executor:
             futures = [
-                executor.submit(
-                    _worker_thread_entry,
-                    worker_id,
-                    batch_size,
-                    poll,
-                    poll_interval,
-                    crawl_mode,
-                    stop_event,
-                )
-                for worker_id in range(1, workers + 1)
+                executor.submit(_worker_thread_entry, worker_id, config, stop_event)
+                for worker_id in range(1, config.workers + 1)
             ]
             for fut in as_completed(futures):
                 worker_results.append(fut.result())
@@ -260,7 +283,7 @@ def run_threaded_workers(
 
     worker_results.sort(key=lambda r: r["worker_id"])
     return {
-        "workers": workers,
+        "workers": config.workers,
         "total_claimed_jobs": sum(r["claimed_jobs"] for r in worker_results),
         "total_completed_batches": sum(r["completed_batches"] for r in worker_results),
         "total_failed_batches": sum(r["failed_batches"] for r in worker_results),
@@ -286,6 +309,12 @@ def main() -> None:
     )
     parser.add_argument("--poll", action="store_true", help="Kuyruk boşalsa bile yeni iş bekle")
     parser.add_argument("--poll-interval", type=float, default=3.0, help="Boş kuyrukta bekleme süresi (sn)")
+    parser.add_argument(
+        "--subprocess-timeout",
+        type=int,
+        default=DEFAULT_SUBPROCESS_TIMEOUT_S,
+        help="Tek bir Scrapy batch sürecinin maksimum çalışma süresi (sn)",
+    )
     args = parser.parse_args()
 
     resolve_run_log_dir()
@@ -299,6 +328,7 @@ def main() -> None:
         poll=args.poll,
         poll_interval=args.poll_interval,
         crawl_mode=args.crawl_mode,
+        subprocess_timeout_s=args.subprocess_timeout,
     )
     print(f"[RUNNER] Tamamlandı: {summary}")
 

@@ -26,3 +26,17 @@ class PersonScrapyItem(scrapy.Item):
     extraction_method = scrapy.Field()
     raw_value = scrapy.Field()
     confidence = scrapy.Field()
+
+class ProductScrapyItem(scrapy.Item):
+    company_id = scrapy.Field()
+    crawl_job_id = scrapy.Field()
+    domain = scrapy.Field()
+    source_url = scrapy.Field()
+    name = scrapy.Field()
+    normalized_name = scrapy.Field()
+    category = scrapy.Field()
+    sku_code = scrapy.Field()
+    description = scrapy.Field()
+    extraction_method = scrapy.Field()
+    raw_value = scrapy.Field()
+    confidence = scrapy.Field()
